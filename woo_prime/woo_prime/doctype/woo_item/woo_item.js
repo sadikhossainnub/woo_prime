@@ -269,15 +269,6 @@ frappe.ui.form.on("Woo Item", {
 									? __("Product ID: {0}", [frm.doc.woo_product_id])
 									: __("No WooCommerce product linked"),
 							},
-							{
-								fieldname: "delete_item_master",
-								label: __("Also delete from ERPNext Item Master"),
-								fieldtype: "Check",
-								default: 1,
-								description: frm.doc.item_code
-									? __("Item Code: {0}", [frm.doc.item_code])
-									: __("No ERPNext Item linked"),
-							},
 						],
 						primary_action_label: __("Delete"),
 						primary_action: function (values) {
@@ -288,9 +279,6 @@ frappe.ui.form.on("Woo Item", {
 							if (values.delete_from_woocommerce) {
 								confirm_lines.push("<br>✅ " + __("Will delete from WooCommerce"));
 							}
-							if (values.delete_item_master) {
-								confirm_lines.push("<br>✅ " + __("Will delete from ERPNext Item Master"));
-							}
 							frappe.confirm(
 								confirm_lines.join(""),
 								function () {
@@ -298,7 +286,6 @@ frappe.ui.form.on("Woo Item", {
 										method: "woo_prime.woo_prime.doctype.woo_item.woo_item.delete_woo_item",
 										args: {
 											woo_item_name: frm.doc.name,
-											delete_item_master: values.delete_item_master ? 1 : 0,
 											delete_from_woocommerce: values.delete_from_woocommerce ? 1 : 0,
 										},
 										freeze: true,

@@ -2597,18 +2597,13 @@ def _get_cat_cache():
 
 
 def _get_woo_category_ids(woo_item, api):
-	"""Extract and sync WooCommerce category IDs for a Woo Item (supports multi-selection and parent-child hierarchy)."""
+	"""Extract and sync WooCommerce category IDs for a Woo Item."""
 	category_ids = []
 	seen_ids = set()
 
 	def add_category_by_name(cat_name):
 		if not cat_name:
 			return
-
-		# Recursively add parent category first to preserve hierarchy
-		parent_cat = frappe.db.get_value("Woo Category", cat_name, "parent_woo_category")
-		if parent_cat:
-			add_category_by_name(parent_cat)
 
 		woo_cat_id = frappe.db.get_value("Woo Category", cat_name, "woo_category_id")
 		if not woo_cat_id:

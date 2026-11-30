@@ -2769,23 +2769,21 @@ def _delete_linked_sync_logs(reference_doctype, reference_name):
 
 
 @frappe.whitelist()
-def delete_woo_item(woo_item_name, delete_item_master=False, delete_from_woocommerce=False):
-	"""Delete a Woo Item with optional cascade to ERPNext Item Master and/or WooCommerce.
+def delete_woo_item(woo_item_name, delete_from_woocommerce=False):
+	"""Delete a Woo Item with optional cascade to WooCommerce.
 
 	Args:
 		woo_item_name (str): Name of the Woo Item document.
-		delete_item_master (bool|int): If truthy, also delete from ERPNext Item Master.
 		delete_from_woocommerce (bool|int): If truthy, also delete the product from WooCommerce.
 
 	Handles:
 		- Simple product → delete the single WC product.
 		- Template (has_variants) → delete WC variable product (all WC variations cascade).
-		  Also delete all variant Woo Item docs and, if delete_item_master, all variant Items.
+		  Also delete all variant Woo Item docs.
 		- Variant (variant_of set) → delete only the WC variation under its parent product.
 	"""
 	frappe.only_for(["System Manager", "Woo Manager", "Website Manager"])
 
-	delete_item_master = _parse_bool(delete_item_master)
 	delete_from_woocommerce = _parse_bool(delete_from_woocommerce)
 
 	woo_item = frappe.get_doc("Woo Item", woo_item_name)
@@ -2831,25 +2829,6 @@ def delete_woo_item(woo_item_name, delete_item_master=False, delete_from_woocomm
 		except Exception as exc:
 			errors.append(f"WooCommerce: {exc}")
 			frappe.log_error(title=f"WooCommerce delete failed: {woo_item_name}", message=frappe.get_traceback())
-
-	# --- ERPNext Item Master deletion ---
-	if delete_item_master and item_code:
-		try:
-			if is_template:
-				# Delete all variant Items first
-				variant_items = frappe.get_all(
-					"Item", filters={"variant_of": item_code}, pluck="name"
-				)
-				for v_item in variant_items:
-					frappe.delete_doc("Item", v_item, ignore_permissions=True, force=True)
-			# Delete the template/simple item itself
-			frappe.delete_doc("Item", item_code, ignore_permissions=True, force=True)
-		except Exception as exc:
-			errors.append(f"ERPNext Item: {exc}")
-			frappe.log_error(
-				title=f"ERPNext Item delete failed: {woo_item_name}",
-				message=frappe.get_traceback(),
-			)
 
 	# WooCommerce delete failed হলে Woo Item মুছবেন না
 	if errors and delete_from_woocommerce:
@@ -2901,8 +2880,6 @@ def delete_woo_item(woo_item_name, delete_item_master=False, delete_from_woocomm
 	parts = [f"Woo Item: {woo_item_name}"]
 	if delete_from_woocommerce:
 		parts.append("WooCommerce: yes")
-	if delete_item_master:
-		parts.append("ERPNext Item: yes")
 	if is_template:
 		parts.append("Type: Template (cascade)")
 	elif is_variant:
@@ -2919,7 +2896,6 @@ def delete_woo_item(woo_item_name, delete_item_master=False, delete_from_woocomm
 			"woo_item_name": woo_item_name,
 			"item_name": item_name_label,
 			"delete_from_woocommerce": bool(delete_from_woocommerce),
-			"delete_item_master": bool(delete_item_master),
 			"details": parts,
 		},
 		response_data={"status": status, "errors": errors} if errors else {"status": "Success", "deleted": True},
