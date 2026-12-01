@@ -600,6 +600,13 @@ def sync_pricing_rule_to_woo(pricing_rule_name, dry_run=False):
 				except Exception as var_err:
 					errors += 1
 					frappe.log_error(f"Sale price sync variation error for {item.name}: {var_err}")
+					from woo_prime.api.woo_api import WooInvalidIdError
+					if isinstance(var_err, WooInvalidIdError):
+						try:
+							from woo_prime.api.sync import reset_woo_ids
+							reset_woo_ids(frappe.get_doc("Woo Item", item.name), unpublish=True, reason=str(var_err))
+						except Exception:
+							pass
 				continue
 
 			# Standalone product batch
@@ -653,6 +660,13 @@ def sync_pricing_rule_to_woo(pricing_rule_name, dry_run=False):
 					except Exception as single_err:
 						errors += 1
 						frappe.log_error(f"Single sale price fallback error for {meta_item['name']}: {single_err}")
+						from woo_prime.api.woo_api import WooInvalidIdError
+						if isinstance(single_err, WooInvalidIdError):
+							try:
+								from woo_prime.api.sync import reset_woo_ids
+								reset_woo_ids(frappe.get_doc("Woo Item", meta_item["name"]), unpublish=True, reason=str(single_err))
+							except Exception:
+								pass
 
 	return {"status": "completed", "synced": synced, "skipped": skipped, "errors": errors}
 
@@ -768,6 +782,13 @@ def clear_sale_price_for_items(item_codes, dry_run=False, rule_name=""):
 				except Exception as var_err:
 					errors += 1
 					frappe.log_error(f"Variation sale price clear/update error: {var_err}")
+					from woo_prime.api.woo_api import WooInvalidIdError
+					if isinstance(var_err, WooInvalidIdError):
+						try:
+							from woo_prime.api.sync import reset_woo_ids
+							reset_woo_ids(frappe.get_doc("Woo Item", item.name), unpublish=True, reason=str(var_err))
+						except Exception:
+							pass
 				continue
 
 			p_data = {
@@ -814,6 +835,13 @@ def clear_sale_price_for_items(item_codes, dry_run=False, rule_name=""):
 					except Exception as single_err:
 						errors += 1
 						frappe.log_error(f"Single clear fallback error for {meta_item['name']}: {single_err}")
+						from woo_prime.api.woo_api import WooInvalidIdError
+						if isinstance(single_err, WooInvalidIdError):
+							try:
+								from woo_prime.api.sync import reset_woo_ids
+								reset_woo_ids(frappe.get_doc("Woo Item", meta_item["name"]), unpublish=True, reason=str(single_err))
+							except Exception:
+								pass
 
 	return {"status": "completed", "cleared": cleared, "updated": updated, "skipped": skipped, "errors": errors}
 

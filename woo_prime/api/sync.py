@@ -10,6 +10,104 @@ import frappe
 from frappe import _
 from frappe.utils import now_datetime, flt, today, add_days
 from woo_prime.utils import safe_log_error, clean_text
+from woo_prime.api.woo_api import WooInvalidIdError, is_invalid_id_error
+
+
+def reset_woo_ids(woo_item, unpublish=False, reason=None):
+	"""Reset stale WooCommerce IDs, URLs, and sync state on a Woo Item (and its variants if template).
+
+	Args:
+		woo_item: Woo Item document (or mock)
+		unpublish: When True, also set published = 0
+		reason: Optional error/context string for logging
+	"""
+	old_id = getattr(woo_item, "woo_product_id", None)
+	woo_item.woo_product_id = 0
+	woo_item.woo_product_url = ""
+	woo_item.last_synced = None
+	woo_item.sync_status = "Not Synced"
+	if unpublish:
+		woo_item.published = 0
+
+	reset_fields = {
+		"woo_product_id": 0,
+		"woo_product_url": "",
+		"last_synced": None,
+		"sync_status": "Not Synced",
+	}
+	if unpublish:
+		reset_fields["published"] = 0
+
+	try:
+		if getattr(woo_item, "name", None):
+			frappe.db.set_value("Woo Item", woo_item.name, reset_fields, update_modified=False)
+	except Exception:
+		pass
+
+	reset_variants = []
+	item_code = getattr(woo_item, "item_code", None)
+	is_template = bool(
+		getattr(woo_item, "has_variants", 0)
+		or getattr(woo_item, "published_as", "") == "template"
+	)
+	if not is_template and item_code:
+		try:
+			is_template = bool(frappe.db.get_value("Item", item_code, "has_variants"))
+		except Exception:
+			pass
+
+	if is_template and item_code:
+		variant_map = {}
+		try:
+			for v in frappe.get_all(
+				"Woo Item",
+				filters={"variant_of": item_code},
+				fields=["name", "woo_product_id", "woo_product_type", "published_as"],
+			):
+				variant_map[v["name"]] = v
+		except Exception:
+			pass
+
+		try:
+			erp_variants = frappe.get_all("Item", filters={"variant_of": item_code}, pluck="name") or []
+			if erp_variants:
+				for v in frappe.get_all(
+					"Woo Item",
+					filters={"item_code": ["in", erp_variants]},
+					fields=["name", "woo_product_id", "woo_product_type", "published_as"],
+				):
+					variant_map[v["name"]] = v
+		except Exception:
+			pass
+
+		for v_name, v_info in variant_map.items():
+			if v_info.get("woo_product_type") == "Simple Item" and v_info.get("published_as") == "simple":
+				continue
+			old_v_id = v_info.get("woo_product_id")
+			try:
+				frappe.db.set_value("Woo Item", v_name, reset_fields, update_modified=False)
+			except Exception:
+				pass
+			reset_variants.append((v_name, old_v_id))
+
+	try:
+		frappe.log_error(
+			title="woo_prime: Reset stale WooCommerce IDs",
+			message=(
+				f"Reset Woo Item '{getattr(woo_item, 'name', '')}' (item_code={item_code}, "
+				f"old_woo_product_id={old_id}, unpublish={unpublish}).\n"
+				f"Reset variants ({len(reset_variants)}): {reset_variants}\n"
+				f"Reason: {reason or 'Invalid/deleted WooCommerce ID'}"
+			),
+		)
+	except Exception:
+		pass
+
+	return {
+		"woo_item": getattr(woo_item, "name", None),
+		"old_woo_product_id": old_id,
+		"reset_variants": reset_variants,
+	}
 
 
 def _parse_bool(value):
@@ -1064,17 +1162,21 @@ def sync_partial_item_to_woo(woo_item, changed_fields):
 		return {"status": "skipped", "message": "No payload generated for changed fields"}
 
 	# Handle variation vs product
-	if item.variant_of and getattr(woo_item, "woo_product_type", "") != "Simple Item":
-		parent_woo_id = _resolve_parent_woo_id(item.variant_of, getattr(woo_item, "woo_product_type", None))
-		if parent_woo_id and woo_item.woo_product_id:
-			if "images" in payload:
-				payload["image"] = payload["images"][0] if payload["images"] else {"id": 0}
-				del payload["images"]
-			payload.pop("categories", None)
-			payload.pop("tags", None)
-			return api.update_product_variation(parent_woo_id, woo_item.woo_product_id, payload)
-	else:
-		return api.update_product(woo_item.woo_product_id, payload)
+	try:
+		if item.variant_of and getattr(woo_item, "woo_product_type", "") != "Simple Item":
+			parent_woo_id = _resolve_parent_woo_id(item.variant_of, getattr(woo_item, "woo_product_type", None))
+			if parent_woo_id and woo_item.woo_product_id:
+				if "images" in payload:
+					payload["image"] = payload["images"][0] if payload["images"] else {"id": 0}
+					del payload["images"]
+				payload.pop("categories", None)
+				payload.pop("tags", None)
+				return api.update_product_variation(parent_woo_id, woo_item.woo_product_id, payload, _retry_create=False)
+		else:
+			return api.update_product(woo_item.woo_product_id, payload, _retry_create=False)
+	except WooInvalidIdError as inv_err:
+		reset_woo_ids(woo_item, reason=str(inv_err))
+		return publish_item_to_woo(woo_item)
 
 
 def _build_common_product_fields(woo_item, item):
@@ -1191,7 +1293,14 @@ def _publish_simple_item_to_woo(woo_item, item, api, settings, sync_images=True)
 			product_data["tags"] = tags_list
 
 	if woo_item.woo_product_id:
-		result = api.update_product(woo_item.woo_product_id, product_data)
+		try:
+			result = api.update_product(woo_item.woo_product_id, product_data, _retry_create=False)
+		except WooInvalidIdError as inv_err:
+			reset_woo_ids(woo_item, reason=str(inv_err))
+			if "images" not in product_data:
+				images = _get_item_images(item, woo_item, api, settings)
+				product_data["images"] = images if images else []
+			result = api.create_product(product_data)
 	else:
 		existing_id = None
 		if product_data.get("sku"):
@@ -1305,7 +1414,7 @@ def _ensure_woo_attribute_terms(api, attr_id, options):
 		frappe.logger("woo_prime").warning(f"Error ensuring terms for attribute {attr_id}: {e}")
 
 
-def _publish_template_item_to_woo(woo_item, item, api, settings, sync_images=True):
+def _publish_template_item_to_woo(woo_item, item, api, settings, sync_images=True, _parent_retried=False):
 	"""Publish an ERPNext Template Item and all its variants as a WooCommerce Variable Product using batch API."""
 	import html
 
@@ -1493,7 +1602,14 @@ def _publish_template_item_to_woo(woo_item, item, api, settings, sync_images=Tru
 			product_data["tags"] = tags_list
 
 	if woo_item.woo_product_id:
-		result = api.update_product(woo_item.woo_product_id, product_data)
+		try:
+			result = api.update_product(woo_item.woo_product_id, product_data, _retry_create=False)
+		except WooInvalidIdError as inv_err:
+			reset_woo_ids(woo_item, reason=str(inv_err))
+			if "images" not in product_data:
+				images = _get_item_images(item, woo_item, api, settings)
+				product_data["images"] = images if images else []
+			result = api.create_product(product_data)
 	else:
 		# Check WooCommerce by SKU first to prevent creating duplicate products
 		existing_id = None
@@ -1669,6 +1785,8 @@ def _publish_template_item_to_woo(woo_item, item, api, settings, sync_images=Tru
 								child_item = meta["child_woo_item"]
 								break
 						try:
+							if child_item and is_invalid_id_error(r):
+								reset_woo_ids(child_item, reason=f"Variation batch invalid ID: {r.get('error')}")
 							new_var = api.create_product_variation(parent_woo_id, v_payload)
 							if new_var and new_var.get("id"):
 								res_by_id[new_var.get("id")] = new_var
@@ -1756,6 +1874,11 @@ def _publish_template_item_to_woo(woo_item, item, api, settings, sync_images=Tru
 						child_woo_item.flags.in_woo_sync = True
 						child_woo_item.flags.ignore_version = True
 						child_woo_item.save(ignore_permissions=True)
+			except WooInvalidIdError as inv_err:
+				if not _parent_retried:
+					reset_woo_ids(woo_item, reason=str(inv_err))
+					return _publish_template_item_to_woo(woo_item, item, api, settings, sync_images=sync_images, _parent_retried=True)
+				raise
 			except Exception as e:
 				frappe.log_error(f"Batch variations sync failed for template {item.name}: {e}")
 				create_log(
@@ -2228,7 +2351,7 @@ def _prepare_variation_payload(child_woo_item, v_item, api, settings, variation_
 	return var_data
 
 
-def _publish_variation_data(parent_woo_id, child_woo_item, v_item, api, settings, variation_attr_keys=None, sync_images=False):
+def _publish_variation_data(parent_woo_id, child_woo_item, v_item, api, settings, variation_attr_keys=None, sync_images=False, _parent_retried=False):
 	"""Publish a single variation to WooCommerce under parent variable product."""
 	import html
 	from woo_prime.woo_prime.doctype.woo_sync_log.woo_sync_log import create_log
@@ -2256,17 +2379,41 @@ def _publish_variation_data(parent_woo_id, child_woo_item, v_item, api, settings
 	try:
 		if child_woo_item.woo_product_id:
 			try:
-				res = api.update_product_variation(parent_woo_id, child_woo_item.woo_product_id, var_data)
+				res = api.update_product_variation(parent_woo_id, child_woo_item.woo_product_id, var_data, _retry_create=False)
+			except WooInvalidIdError as inv_err:
+				# Variation ID was deleted or invalid in WooCommerce; reset and recreate
+				reset_woo_ids(child_woo_item, reason=str(inv_err))
+				try:
+					res = api.create_product_variation(parent_woo_id, var_data)
+				except WooInvalidIdError as parent_inv_err:
+					if not _parent_retried and getattr(v_item, "variant_of", None):
+						parent_item = frappe.get_doc("Item", v_item.variant_of)
+						parent_woo_item = get_or_create_woo_item(v_item.variant_of, parent_item.item_code)
+						reset_woo_ids(parent_woo_item, reason=str(parent_inv_err))
+						_publish_template_item_to_woo(parent_woo_item, parent_item, api, settings, sync_images=sync_images, _parent_retried=True)
+						child_woo_item.reload()
+						return {"id": child_woo_item.woo_product_id, "permalink": child_woo_item.woo_product_url}
+					raise
 			except Exception as e:
 				err_str = str(e).lower()
 				if "404" in err_str or "not found" in err_str or "invalid id" in err_str:
 					# Variation ID was deleted or invalid in WooCommerce; reset and recreate
-					child_woo_item.woo_product_id = 0
+					reset_woo_ids(child_woo_item, reason=str(e))
 					res = api.create_product_variation(parent_woo_id, var_data)
 				else:
 					raise
 		else:
-			res = api.create_product_variation(parent_woo_id, var_data)
+			try:
+				res = api.create_product_variation(parent_woo_id, var_data)
+			except WooInvalidIdError as parent_inv_err:
+				if not _parent_retried and getattr(v_item, "variant_of", None):
+					parent_item = frappe.get_doc("Item", v_item.variant_of)
+					parent_woo_item = get_or_create_woo_item(v_item.variant_of, parent_item.item_code)
+					reset_woo_ids(parent_woo_item, reason=str(parent_inv_err))
+					_publish_template_item_to_woo(parent_woo_item, parent_item, api, settings, sync_images=sync_images, _parent_retried=True)
+					child_woo_item.reload()
+					return {"id": child_woo_item.woo_product_id, "permalink": child_woo_item.woo_product_url}
+				raise
 	except Exception as exc:
 		# Image resilience: if failure occurred with image payload, retry without image
 		if "image" in var_data:
@@ -2965,7 +3112,14 @@ def sync_stock_to_woo(woo_item):
 				api.update_stock(woo_item.woo_product_id, stock_qty, manage_stock=manage_stock)
 	except frappe.ValidationError as e:
 		err_msg = str(e)
-		if ("404" in err_msg or "not found" in err_msg.lower()) and parent_woo_id and woo_item.published:
+		is_inv_id = (
+			isinstance(e, WooInvalidIdError)
+			or "404" in err_msg
+			or "not found" in err_msg.lower()
+			or "invalid id" in err_msg.lower()
+			or "woocommerce_rest_product" in err_msg.lower()
+		)
+		if is_inv_id and parent_woo_id and woo_item.published:
 			try:
 				# Task 1: Resolve real parent_id from WooCommerce to avoid stale parent issues
 				real_parent = parent_woo_id  # fallback
@@ -2976,10 +3130,10 @@ def sync_stock_to_woo(woo_item):
 						if resolved:
 							real_parent = resolved
 					except Exception as exc:
-						# 404 means product is gone, will recreate below
+						# 404/invalid ID means product is gone, will recreate below
 						frappe.logger("woo_prime").debug(f"Could not fetch live parent: {exc}")
-				
-				woo_item.woo_product_id = 0
+
+				reset_woo_ids(woo_item, reason=err_msg)
 				v_item = frappe.get_doc("Item", woo_item.item_code)
 				res = _publish_variation_data(real_parent, woo_item, v_item, api, settings)
 				if res and res.get("id"):
@@ -2995,13 +3149,14 @@ def sync_stock_to_woo(woo_item):
 			except Exception as rec_err:
 				frappe.log_error(f"Stock sync variation recovery failed for {woo_item.name}: {rec_err}")
 
-		# If recovery failed or not a variation, mark as unpublished
-		woo_item.published = 0
-		woo_item.woo_product_id = 0
-		woo_item.db_set("published", 0)
-		woo_item.db_set("woo_product_id", 0)
+		# If recovery failed or not a variation, reset stale IDs and mark as unpublished without crashing
+		old_ref_id = str(woo_item.woo_product_id or "")
+		reset_woo_ids(woo_item, unpublish=True, reason=err_msg)
 		woo_item.sync_status = "Error"
-		woo_item.db_set("sync_status", "Error")
+		try:
+			woo_item.db_set("sync_status", "Error")
+		except Exception:
+			pass
 
 		from woo_prime.woo_prime.doctype.woo_sync_log.woo_sync_log import create_log
 		create_log(
@@ -3010,13 +3165,13 @@ def sync_stock_to_woo(woo_item):
 			status="Failed",
 			reference_doctype="Woo Item",
 			reference_name=woo_item.name,
-			woo_reference_id=str(woo_item.woo_product_id or ""),
+			woo_reference_id=old_ref_id,
 			request_data={"item_code": woo_item.item_code, "stock_quantity": stock_qty, "warehouse": settings.default_warehouse},
 			response_data={"error": err_msg},
 			error_message=err_msg,
 		)
-		frappe.logger("woo_prime").error(f"[sync_stock_to_woo] 404/error for {woo_item.name}: {err_msg}")
-		frappe.throw(err_msg)
+		frappe.logger("woo_prime").error(f"[sync_stock_to_woo] invalid ID/error for {woo_item.name}: {err_msg}")
+		return
 
 	woo_item.db_set("last_pushed_qty", int(stock_qty))
 
@@ -3126,7 +3281,14 @@ def sync_price_to_woo(woo_item):
 				)
 	except frappe.ValidationError as e:
 		err_msg = str(e)
-		if ("404" in err_msg or "not found" in err_msg.lower()) and parent_woo_id and woo_item.published:
+		is_inv_id = (
+			isinstance(e, WooInvalidIdError)
+			or "404" in err_msg
+			or "not found" in err_msg.lower()
+			or "invalid id" in err_msg.lower()
+			or "woocommerce_rest_product" in err_msg.lower()
+		)
+		if is_inv_id and parent_woo_id and woo_item.published:
 			try:
 				# Task 1: Resolve real parent_id from WooCommerce to avoid stale parent issues
 				real_parent = parent_woo_id  # fallback
@@ -3137,10 +3299,10 @@ def sync_price_to_woo(woo_item):
 						if resolved:
 							real_parent = resolved
 					except Exception as exc:
-						# 404 means product is gone, will recreate below
+						# 404/invalid ID means product is gone, will recreate below
 						frappe.logger("woo_prime").debug(f"Could not fetch live parent: {exc}")
-				
-				woo_item.woo_product_id = 0
+
+				reset_woo_ids(woo_item, reason=err_msg)
 				v_item = frappe.get_doc("Item", woo_item.item_code)
 				res = _publish_variation_data(real_parent, woo_item, v_item, api, settings)
 				if res and res.get("id"):
@@ -3161,12 +3323,13 @@ def sync_price_to_woo(woo_item):
 			except Exception as rec_err:
 				frappe.log_error(f"Price sync variation recovery failed for {woo_item.name}: {rec_err}")
 
-		woo_item.published = 0
-		woo_item.woo_product_id = 0
-		woo_item.db_set("published", 0)
-		woo_item.db_set("woo_product_id", 0)
+		old_ref_id = str(woo_item.woo_product_id or "")
+		reset_woo_ids(woo_item, unpublish=True, reason=err_msg)
 		woo_item.sync_status = "Error"
-		woo_item.db_set("sync_status", "Error")
+		try:
+			woo_item.db_set("sync_status", "Error")
+		except Exception:
+			pass
 		from woo_prime.woo_prime.doctype.woo_sync_log.woo_sync_log import create_log
 		create_log(
 			sync_type="Price",
@@ -3174,12 +3337,12 @@ def sync_price_to_woo(woo_item):
 			status="Failed",
 			reference_doctype="Woo Item",
 			reference_name=woo_item.name,
-			woo_reference_id=str(woo_item.woo_product_id),
+			woo_reference_id=old_ref_id,
 			request_data={"item_code": woo_item.item_code, "regular_price": regular_price, "sale_price": sale_price if not clear_sale else ""},
 			response_data={"error": err_msg},
 			error_message=err_msg,
 		)
-		frappe.logger("woo_prime").error(f"[sync_price_to_woo] 404/error for {woo_item.name}: {err_msg}")
+		frappe.logger("woo_prime").error(f"[sync_price_to_woo] invalid ID/error for {woo_item.name}: {err_msg}")
 		return
 
 	from woo_prime.woo_prime.doctype.woo_sync_log.woo_sync_log import create_log
@@ -3468,8 +3631,18 @@ def sync_all_stock(force=False):
 
 		if batch_updates:
 			try:
-				api.batch_products({"update": batch_updates})
-				for doc_name, pushed_qty in batch_docs:
+				batch_res = api.batch_products({"update": batch_updates})
+				update_results = batch_res.get("update", []) if isinstance(batch_res, dict) else []
+				for idx, (doc_name, pushed_qty) in enumerate(batch_docs):
+					r = update_results[idx] if idx < len(update_results) else None
+					if isinstance(r, dict) and r.get("error"):
+						if is_invalid_id_error(r):
+							try:
+								doc = frappe.get_doc("Woo Item", doc_name)
+								reset_woo_ids(doc, unpublish=True, reason=f"Batch stock invalid ID: {r.get('error')}")
+							except Exception:
+								pass
+						continue
 					frappe.db.set_value(
 						"Woo Item", doc_name,
 						{
@@ -3572,8 +3745,18 @@ def sync_all_prices(force=False):
 
 		if batch_updates:
 			try:
-				api.batch_products({"update": batch_updates})
-				for doc_name, pushed_price in batch_docs:
+				batch_res = api.batch_products({"update": batch_updates})
+				update_results = batch_res.get("update", []) if isinstance(batch_res, dict) else []
+				for idx, (doc_name, pushed_price) in enumerate(batch_docs):
+					r = update_results[idx] if idx < len(update_results) else None
+					if isinstance(r, dict) and r.get("error"):
+						if is_invalid_id_error(r):
+							try:
+								doc = frappe.get_doc("Woo Item", doc_name)
+								reset_woo_ids(doc, unpublish=True, reason=f"Batch price invalid ID: {r.get('error')}")
+							except Exception:
+								pass
+						continue
 					frappe.db.set_value(
 						"Woo Item", doc_name,
 						{

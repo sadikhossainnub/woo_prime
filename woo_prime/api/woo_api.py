@@ -50,6 +50,68 @@ def is_woocommerce_json_error(response):
 	return False
 
 
+INVALID_ID_ERROR_CODES = {
+	"woocommerce_rest_product_invalid_id",
+	"woocommerce_rest_product_variation_invalid_id",
+	"woocommerce_rest_invalid_id",
+	"rest_post_invalid_id",
+}
+
+
+class WooInvalidIdError(frappe.ValidationError):
+	"""Raised when WooCommerce reports an invalid or deleted product/variation ID (400/404)."""
+	pass
+
+
+def is_invalid_id_error(response):
+	"""Return True if a WooCommerce HTTP response or batch error dict indicates an invalid/deleted ID."""
+	if response is None:
+		return False
+
+	if isinstance(response, dict):
+		err = response.get("error") if isinstance(response.get("error"), dict) else response
+		code = str(err.get("code") or "").strip().lower()
+		msg = str(err.get("message") or "").strip().lower()
+		status = (err.get("data") or {}).get("status") if isinstance(err.get("data"), dict) else None
+		if code in INVALID_ID_ERROR_CODES or "invalid_id" in code:
+			return True
+		if status in (400, 404) and "invalid id" in msg:
+			return True
+		if status == 404 and code != "rest_no_route":
+			return True
+		return False
+
+	status_code = getattr(response, "status_code", None)
+	if status_code not in (400, 404):
+		return False
+
+	code = ""
+	msg = ""
+	try:
+		data = response.json()
+		if isinstance(data, dict):
+			code = str(data.get("code") or "").strip().lower()
+			msg = str(data.get("message") or "").strip().lower()
+	except Exception:
+		pass
+
+	if code in INVALID_ID_ERROR_CODES or "invalid_id" in code:
+		return True
+	if status_code == 404 and code != "rest_no_route":
+		return True
+	if "invalid id" in msg:
+		return True
+
+	text_lower = str(getattr(response, "text", "") or "").lower()
+	for err_code in INVALID_ID_ERROR_CODES:
+		if err_code in text_lower:
+			return True
+	if "invalid id" in text_lower:
+		return True
+
+	return False
+
+
 def _format_iso_datetime(val, is_end=False):
 	"""Format date / datetime value into ISO 8601 format required by WooCommerce REST API (YYYY-MM-DDTHH:MM:SS)."""
 	if not val:
@@ -444,8 +506,13 @@ class WooAPI:
 		response = self.put(f"products/{product_id}", data=product_data)
 		if response.status_code == 200:
 			return response.json()
-		if response.status_code == 404 and _retry_create:
-			return self.create_product(product_data)
+		if is_invalid_id_error(response):
+			if _retry_create:
+				return self.create_product(product_data)
+			frappe.throw(
+				f"WooCommerce product #{product_id} invalid/not found ({response.status_code}): {response.text[:300]}",
+				WooInvalidIdError,
+			)
 		if self._is_image_error(response):
 			images = product_data.get("images")
 			if images and isinstance(images, list):
@@ -503,6 +570,12 @@ class WooAPI:
 					return self._recover_and_update_variation(parent_id, resource_id, variation_data)
 			except Exception:
 				frappe.log_error(title="woo_prime: Auto-link variation failed", message=frappe.get_traceback())
+
+		if is_invalid_id_error(response):
+			frappe.throw(
+				f"WooCommerce parent product #{parent_id} invalid/not found ({response.status_code}): {response.text[:300]}",
+				WooInvalidIdError,
+			)
 
 		frappe.throw(f"WooCommerce API Error ({response.status_code}): {response.text[:500]}")
 
@@ -597,8 +670,13 @@ class WooAPI:
 		response = self.put(f"products/{parent_id}/variations/{variation_id}", data=variation_data)
 		if response.status_code == 200:
 			return response.json()
-		if response.status_code == 404 and _retry_create:
-			return self.create_product_variation(parent_id, variation_data)
+		if is_invalid_id_error(response):
+			if _retry_create:
+				return self.create_product_variation(parent_id, variation_data)
+			frappe.throw(
+				f"WooCommerce variation #{variation_id} (parent #{parent_id}) invalid/not found ({response.status_code}): {response.text[:300]}",
+				WooInvalidIdError,
+			)
 		if self._is_image_error(response):
 			retry = self.put(
 				f"products/{parent_id}/variations/{variation_id}",
@@ -642,6 +720,11 @@ class WooAPI:
 		response = self.post(f"products/{parent_id}/variations/batch", data=batch_data)
 		if response.status_code in (200, 201):
 			return response.json()
+		elif is_invalid_id_error(response):
+			frappe.throw(
+				f"WooCommerce parent product #{parent_id} invalid/not found ({response.status_code}): {response.text[:300]}",
+				WooInvalidIdError,
+			)
 		else:
 			frappe.throw(
 				f"WooCommerce API Batch Variations Error ({response.status_code}): {response.text[:500]}"
@@ -959,10 +1042,10 @@ class WooAPI:
 		response = self.put(f"products/{product_id}", data=data)
 		if response.status_code == 200:
 			return response.json()
-		if response.status_code == 404:
+		if is_invalid_id_error(response):
 			frappe.throw(
-				f"WooCommerce product #{product_id} not found (404) — mark as unpublished",
-				frappe.ValidationError,
+				f"WooCommerce product #{product_id} not found ({response.status_code}) — mark as unpublished",
+				WooInvalidIdError,
 			)
 		frappe.throw(f"WooCommerce API Error ({response.status_code}): {response.text[:500]}")
 
@@ -992,10 +1075,10 @@ class WooAPI:
 		response = self.put(f"products/{parent_id}/variations/{variation_id}", data=data)
 		if response.status_code == 200:
 			return response.json()
-		if response.status_code == 404:
+		if is_invalid_id_error(response):
 			frappe.throw(
-				f"WooCommerce variation #{variation_id} (parent #{parent_id}) not found (404) — mark as unpublished",
-				frappe.ValidationError,
+				f"WooCommerce variation #{variation_id} (parent #{parent_id}) not found ({response.status_code}) — mark as unpublished",
+				WooInvalidIdError,
 			)
 		frappe.throw(f"WooCommerce API Error ({response.status_code}): {response.text[:500]}")
 
@@ -1028,10 +1111,10 @@ class WooAPI:
 		response = self.put(f"products/{product_id}", data=data)
 		if response.status_code == 200:
 			return response.json()
-		if response.status_code == 404:
+		if is_invalid_id_error(response):
 			frappe.throw(
-				f"WooCommerce product #{product_id} not found (404) — mark as unpublished",
-				frappe.ValidationError,
+				f"WooCommerce product #{product_id} not found ({response.status_code}) — mark as unpublished",
+				WooInvalidIdError,
 			)
 		frappe.throw(f"WooCommerce API Error ({response.status_code}): {response.text[:500]}")
 
@@ -1065,10 +1148,10 @@ class WooAPI:
 		response = self.put(f"products/{parent_id}/variations/{variation_id}", data=data)
 		if response.status_code == 200:
 			return response.json()
-		if response.status_code == 404:
+		if is_invalid_id_error(response):
 			frappe.throw(
-				f"WooCommerce variation #{variation_id} (parent #{parent_id}) not found (404) — mark as unpublished",
-				frappe.ValidationError,
+				f"WooCommerce variation #{variation_id} (parent #{parent_id}) not found ({response.status_code}) — mark as unpublished",
+				WooInvalidIdError,
 			)
 		frappe.throw(f"WooCommerce API Error ({response.status_code}): {response.text[:500]}")
 
