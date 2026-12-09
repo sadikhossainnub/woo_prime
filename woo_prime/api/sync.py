@@ -2140,7 +2140,7 @@ def get_or_create_woo_item(item_code, sku=None):
 	if price:
 		woo_item.regular_price = flt(price)
 	try:
-		woo_item.insert(ignore_permissions=True)
+		woo_item.insert(ignore_permissions=True, ignore_mandatory=True)
 	except Exception as e:
 		target_name = sku or item_code
 		if frappe.db.exists("Woo Item", target_name):
@@ -2155,6 +2155,7 @@ def get_or_create_woo_item(item_code, sku=None):
 					woo_item.regular_price = flt(price)
 					changed = True
 			if changed:
+				woo_item.flags.ignore_mandatory = True
 				woo_item.save(ignore_permissions=True)
 		else:
 			raise e

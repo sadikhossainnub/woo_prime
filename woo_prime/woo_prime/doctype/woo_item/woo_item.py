@@ -1672,6 +1672,7 @@ def _process_single_product(prod, settings, default_item_group, auto_create_miss
 	
 	# Save Woo Item (Requirement 8.2) — set flag to prevent on_update re-enqueue
 	woo_item.flags.in_woo_sync = True
+	woo_item.flags.ignore_mandatory = True
 	woo_item.save(ignore_permissions=True)
 
 	# Attach WooCommerce tags to ERPNext Item
@@ -2120,6 +2121,7 @@ def fetch_items_from_woocommerce(auto_create_missing=False, batch_size=10, skip_
 
 			# Set flag to indicate this is an API sync operation
 			woo_item.flags.in_woo_sync = True
+			woo_item.flags.ignore_mandatory = True
 			woo_item.save(ignore_permissions=True)
 			total_fetched += 1
 
@@ -2644,6 +2646,7 @@ def publish_item_from_item_master(item_code, background=True, sync_images=True):
 		woo_item.regular_price = flt(price) if price else 0
 		if item.description:
 			woo_item.woo_description = item.description
+		woo_item.flags.ignore_mandatory = True
 		woo_item.save(ignore_permissions=True)
 		frappe.db.commit()
 

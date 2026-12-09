@@ -162,6 +162,7 @@
    "fieldname": "categories",
    "fieldtype": "Table MultiSelect",
    "label": "WooCommerce Categories (Multi-select)",
+   "mandatory_depends_on": "eval:!doc.variant_of",
    "options": "Woo Item Category"
   },
   {
